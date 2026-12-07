@@ -793,6 +793,7 @@
 
         // Manual purchase cost for tags / loose items that carry none on the Tag Generator (PM-owned, written from the P&L tab)
         window.dbOnValue(window.dbRef(window.firebaseDB, 'pmMeta/costTags'), snap => { pmCostTags = snap.val() || {}; _pmRerenderSoon(); }, err => console.error('[CostTags] read error', err));
+        window.dbOnValue(window.dbRef(window.firebaseDB, 'pmMeta/invRate'), snap => { pmInvRate = snap.val() || {}; _pmRerenderSoon(); }, err => console.error('[InvRate] read error', err));
         window.dbOnValue(window.dbRef(window.firebaseDB, 'pmMeta/costLoose'), snap => { pmCostLoose = snap.val() || {}; _pmRerenderSoon(); }, err => console.error('[CostLoose] read error', err));
         // POS loose presets (read-only) so a loose cost can be linked to a preset
         window.dbOnValue(window.dbRef(window.firebaseDB, 'jewelryData/profiles/presets'), snap => { posPresets = Object.values(snap.val() || {}).filter(x => x && x.name); }, err => console.error('[PosPresets] read error', err));
@@ -3171,7 +3172,7 @@ function computeCombinedAvgRate(metal){
     // Read-only: nothing here writes to Firebase.
     // ═══════════════════════════════════════════════════════════
     let tgTags = {};
-    let pmCostTags = {}, pmCostLoose = {}, posPresets = [];   // manual costs: by tag no / by loose item (or preset) name
+    let pmCostTags = {}, pmCostLoose = {}, pmInvRate = {}, posPresets = [];   // manual costs: by tag no / by loose item (or preset) name
     const _plRange = { from: '', to: '' };
     let _plView = 'sum', _plSort = 'date', _plSearch = '';
     const _plOpen = {}, _plRowMap = {};
@@ -3231,7 +3232,7 @@ function computeCombinedAvgRate(metal){
         return m;
     }
     // Cost of ONE sold invoice line. Returns null when the tag carries no purchase cost.
-    function _plCost(item, tag, saleTs){
+    function _plCost(item, tag, saleTs, adv){
         if (!tag) return null;
         if (tag.ts && saleTs && +tag.ts > saleTs) return null;   // tag made AFTER this sale = reused number: the record is a different item
         const nw = _plNum(item.nlWt) || _plNum(tag.nw), pcs = (item.pc || _plNum(tag.pcs) || 1);
@@ -3247,11 +3248,20 @@ function computeCombinedAvgRate(metal){
         if (!(pureRate > 0)) { const r = _plNum(item.rate), ratio = _purityRatio(metalKey, item.stamp || tag.mstamp || tag.stamp || ''); pureRate = (r > 0 && ratio > 0) ? r / ratio : 0; }
         if (!(pureRate > 0)) pureRate = getPureRate(metalKey);
         if (!(pureRate > 0)) return null;
+        // Order-book bill: the customer was billed at the BOOKED rate, so item.pureRate is the customer's rate, not what the
+        // metal cost the shop. Cost it at the rate the shop booked (entered on the order); if none was entered, at the
+        // market pure rate on the invoice date. Older bills with neither keep the old behaviour.
+        let rateNote = '';
+        const _os = adv && adv.orderSnapshot;
+        if (_os && metalKey === 'gold' && (!_os.stamp || !(item.stamp || tag.mstamp || tag.stamp) || String(item.stamp || tag.mstamp || tag.stamp).toLowerCase() === String(_os.stamp).toLowerCase())) {
+            if (_plNum(_os.rateBooked) > 0) { pureRate = _plNum(_os.rateBooked); rateNote = ' booked'; }
+            else if (_plNum(adv.livePureGold) > 0) { pureRate = _plNum(adv.livePureGold); rateNote = ' invoice date'; }
+        }
         const fine = nw * (tunch + pw) / 100;
         const metal = fine * pureRate;
         const lab = _plNum(tag.lpc) > 0 ? pcs * _plNum(tag.lpc) : nw * _plNum(tag.lab);
         const making = lab + nw * _plNum(tag.pwt) + pcs * _plNum(tag.prs) + (_plNum(tag.pp) > 0 ? (nw * tunch / 100 * pureRate) * _plNum(tag.pp) / 100 : 0);
-        return { cost: metal + making, metal, making, fine, basis: 'pure @ ' + Math.round(pureRate) };
+        return { cost: metal + making, metal, making, fine, basis: 'pure @ ' + Math.round(pureRate) + rateNote };
     }
 
     // ── Manual costs (tags / loose items with no cost on the Tag Generator) ──
@@ -3279,7 +3289,10 @@ function computeCombinedAvgRate(metal){
             const day = _rpDate(d); if (day < from || day > to) return;
             out.bills++;
             const invKey = String(inv.invoiceNo || inv.billNo || '') + '|' + d.getTime();
-            out.invs[invKey] = { key: invKey, no: inv.invoiceNo || inv.billNo || '', day, ts: d.getTime(), cust: String(inv.custName || '').trim(), mob: String(inv.custMob || '').trim() };
+            // Rate booked set by hand in PM for this invoice (for bills made before the Order Book rate field existed) wins over the order's own
+            const _ovr = pmInvRate[_plFbKey(invKey)];
+            const advEff = (_ovr && _plNum(_ovr.rate) > 0) ? { orderSnapshot: { rateBooked: _plNum(_ovr.rate) } } : inv.advance;
+            out.invs[invKey] = { fromOrder: !!(inv.advance && inv.advance.orderSnapshot), rateBooked: (_ovr && _plNum(_ovr.rate) > 0) ? _plNum(_ovr.rate) : 0, key: invKey, no: inv.invoiceNo || inv.billNo || '', day, ts: d.getTime(), cust: String(inv.custName || '').trim(), mob: String(inv.custMob || '').trim() };
             const t = inv.totals || {};
             // discount (before GST) is spread over the bill's lines in proportion to their value
             const f = (t.sub > 0 && t.disc > 0) ? Math.max(0, Math.min(1, (t.sub - t.disc) / t.sub)) : 1;
@@ -3294,7 +3307,7 @@ function computeCombinedAvgRate(metal){
                 if (!bc && !item.isCustom && (item.isLoose || (item.metal && _plNum(item.nlWt) > 0))) {
                     const lk = _plLooseKey(item), prof = pmCostLoose[_plFbKey(lk)];
                     const lrow = { tag: 'LOOSE', loose: true, lk, lname: _plLooseName(item), day, ts: d.getTime(), name, supplier: '', nw: _plNum(item.nlWt), rev, inv: inv.invoiceNo || inv.billNo || '', invKey, item };
-                    const lc = prof ? _plCost(item, _plManualTag(prof, item), d.getTime()) : null;
+                    const lc = prof ? _plCost(item, _plManualTag(prof, item), d.getTime(), advEff) : null;
                     if (!lc) { lrow.why = prof ? 'saved cost gives nothing for this line' : 'loose item, no cost entered'; out.noCost.push(lrow); return; }
                     lrow.manual = true; lrow.cost = lc.cost; lrow.metal = lc.metal; lrow.making = lc.making; lrow.fine = lc.fine; lrow.basis = lc.basis;
                     lrow.profit = rev - lc.cost; lrow.margin = rev > 0 ? lrow.profit / rev * 100 : 0;
@@ -3302,10 +3315,10 @@ function computeCombinedAvgRate(metal){
                 }
                 if (item.isCustom || !bc) { out.untagged.rev += rev; out.untagged.n++; out.untagList.push({ invKey, rev, name }); return; }
                 const tag = tmap[bc], ov = pmCostTags[_plFbKey(bc)];
-                let c = _plCost(item, tag, d.getTime()), manual = false;
-                if (!c && ov) { c = _plCost(item, _plManualTag(ov, item), d.getTime()); manual = !!c; }   // Tag Generator cost wins; manual entry only fills a gap
+                let c = _plCost(item, tag, d.getTime(), advEff), manual = false;
+                if (!c && ov) { c = _plCost(item, _plManualTag(ov, item), d.getTime(), advEff); manual = !!c; }   // Tag Generator cost wins; manual entry only fills a gap
                 const nkey = String(name).trim().toLowerCase();
-                if (!c) { const np = pmCostLoose[_plFbKey(nkey)]; if (np) { c = _plCost(item, _plManualTag(np, item), d.getTime()); manual = !!c; } }   // cost saved for the whole item name
+                if (!c) { const np = pmCostLoose[_plFbKey(nkey)]; if (np) { c = _plCost(item, _plManualTag(np, item), d.getTime(), advEff); manual = !!c; } }   // cost saved for the whole item name
                 const row = { tag: bc, lk: nkey, lname: name, day, ts: d.getTime(), name, supplier: (tag && tag.supplier) || '', nw: _plNum(item.nlWt), rev, inv: inv.invoiceNo || inv.billNo || '', invKey, item, manual };
                 if (!c) { row.why = !tag ? 'no Tag Generator record' : (tag.ts && +tag.ts > d.getTime() ? 'tag number reused' : 'no purchase cost on tag'); out.noCost.push(row); return; }
                 row.cost = c.cost; row.metal = c.metal; row.making = c.making; row.fine = c.fine; row.basis = c.basis;
@@ -3395,7 +3408,7 @@ function computeCombinedAvgRate(metal){
                 return `<div onclick="plToggle('${_rpEnc(k)}')" style="padding:9px 0; border-top:1px solid var(--border); cursor:pointer;">
                     <div style="display:flex; justify-content:space-between; gap:8px; font-size:13px;"><span><b>${_rpEsc(a.no || 'No. –')}</b> <span style="color:var(--text2); font-size:11px;">${_rpEsc(a.cust || 'Walk-in')}</span></span><b style="color:${_plCol(a.profit)};">${a.cRev > 0 ? _rpFmt(a.profit) : '–'}</b></div>
                     <div style="display:flex; justify-content:space-between; font-size:11px; color:var(--text2);"><span>${_rpShort(a.day)} · ${a.lines.length} line${a.lines.length > 1 ? 's' : ''}${part}</span><span>sold ${_rpFmt(a.rev)}${a.cRev > 0 ? ' · ' + (mg(a) * 100).toFixed(0) + '%' : ''}</span></div>
-                    ${open ? `<div style="margin-top:6px; padding:4px 8px; background:var(--bg,#faf7f2); border-radius:8px; font-size:11.5px;">${a.lines.map(l => `<div style="display:flex; justify-content:space-between; gap:8px; padding:5px 0; border-top:1px dashed var(--border);"><span style="min-width:0; overflow-wrap:anywhere;"><b>${_rpEsc(l.tag)}</b> ${_rpEsc(l.name)}${l.nw ? ' · ' + l.nw.toFixed(3) + ' g' : ''}</span><span style="white-space:nowrap;">${_rpFmt(l.rev)} ${l.nocost ? '<span style="color:#B26A00; font-weight:700;">no cost</span>' : l.flat ? '<span style="color:var(--text2);">flat</span>' : `<b style="color:${_plCol(l.profit)};">${_rpFmt(l.profit)}</b>`}</span></div>`).join('')}<div style="padding:5px 0; border-top:1px solid var(--border); color:var(--text2);">Profit counts only lines with a known cost (sold ${_rpFmt(a.cRev)}, cost ${_rpFmt(a.cost)}).</div></div>` : ''}
+                    ${open ? `<div style="margin-top:6px; padding:4px 8px; background:var(--bg,#faf7f2); border-radius:8px; font-size:11.5px;">${a.lines.map(l => `<div style="display:flex; justify-content:space-between; gap:8px; padding:5px 0; border-top:1px dashed var(--border);"><span style="min-width:0; overflow-wrap:anywhere;"><b>${_rpEsc(l.tag)}</b> ${_rpEsc(l.name)}${l.nw ? ' · ' + l.nw.toFixed(3) + ' g' : ''}</span><span style="white-space:nowrap;">${_rpFmt(l.rev)} ${l.nocost ? '<span style="color:#B26A00; font-weight:700;">no cost</span>' : l.flat ? '<span style="color:var(--text2);">flat</span>' : `<b style="color:${_plCol(l.profit)};">${_rpFmt(l.profit)}</b>`}</span></div>`).join('')}<div style="padding:5px 0; border-top:1px solid var(--border); color:var(--text2);">Profit counts only lines with a known cost (sold ${_rpFmt(a.cRev)}, cost ${_rpFmt(a.cost)}).</div>${(a.fromOrder || a.rateBooked > 0) ? `<div style=\"padding:6px 0 2px;\"><a onclick=\"event.stopPropagation(); plInvRate('${_rpEnc(a.key)}')\" style=\"color:#5e35b1; font-weight:700;\">📌 ${a.rateBooked > 0 ? 'Rate booked ₹' + Math.round(a.rateBooked) + ' — change' : 'Set rate booked (pure ₹/g)'}</a></div>` : ''}</div>` : ''}
                 </div>`;
             }).join('') || '<div class="note" style="padding:10px 0;">Nothing in this range.</div>') + '</div>';
             if (list.length > cap.length) h += `<div class="note" style="text-align:center;">Showing the latest ${cap.length}. Narrow the dates or search to see the rest.</div>`;
@@ -3554,6 +3567,17 @@ function computeCombinedAvgRate(metal){
         el.innerHTML = `Cost ${_rpFmt(c.cost)} (${_rpEsc(c.basis)}) · Profit <b style="color:${_plCol(pr)};">${_rpFmt(pr)}</b> on this piece`;
     }
     function plCostClose(){ document.getElementById('pl-cost-modal').style.display = 'none'; _plCd = null; }
+    // Per-invoice rate booked: for a bill that was made from an Order Book order. Gold lines of the bill are costed at this pure rate.
+    async function plInvRate(enc){
+        if (!_plCostGuard()) return;
+        const key = decodeURIComponent(enc), fb = _plFbKey(key), cur = pmInvRate[fb];
+        const v = prompt('Pure (24K) rate booked for this invoice, ₹ per gram.\nLeave blank to remove and go back to the automatic rate.', cur && cur.rate ? String(cur.rate) : '');
+        if (v === null) return;
+        const n = parseFloat(v);
+        try {
+            await window.dbUpdate(window.dbRef(window.firebaseDB, 'pmMeta/invRate'), { [fb]: n > 0 ? { rate: parseFloat(n.toFixed(2)), inv: key, at: Date.now() } : null });
+        } catch (e) { console.error('[InvRate] save failed', e); showCustomAlert('Could not save — try again.'); }
+    }
     function _plCostGuard(){
         if (_pmAv.active) { showCustomAlert('The archive viewer is read-only. Exit the viewer first.'); return false; }
         if (!window._writeAllowed) { showCustomAlert('Writes are disabled — this copy is running in read-only mode.'); return false; }
