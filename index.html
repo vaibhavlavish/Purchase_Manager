@@ -5641,8 +5641,8 @@ function computeCombinedAvgRate(metal){
             const chips = [];
             if (d.metals.Gold.owed > 0.001) chips.push(`Gold ${d.metals.Gold.owed.toFixed(3)}g`);
             if (d.metals.Silver.owed > 0.001) chips.push(`Silver ${d.metals.Silver.owed.toFixed(3)}g`);
-            if (d.amt.owed > 0.001) chips.push(_pmRs(d.amt.owed));
-            if (d.pc.due > 0.5) chips.push(`Pieces ${_pmRs(d.pc.due)}`);
+            const amtAll = (d.amt.owed > 0.001 ? d.amt.owed : 0) + (d.pc.due > 0.5 ? d.pc.due : 0);
+            if (amtAll > 0.001) chips.push(_pmRs(amtAll));
             const status = chips.length
                 ? `<div style="font-size:12px; font-weight:800; color:#C62828; text-align:right;">${chips.join('<br>')}</div>`
                 : `<div style="font-size:12px; font-weight:800; color:#2E7D32;">${d.active ? 'Settled' : 'No activity'}</div>`;
@@ -5659,8 +5659,7 @@ function computeCombinedAvgRate(metal){
                 const owedBox = (label, val, bad) => `<div style="background:#F7F7F5; border-radius:10px; padding:9px 11px;"><div style="${lbl}">${label}</div><div style="font-size:15px; font-weight:800; color:${bad ? '#C62828' : '#2E7D32'};">${val}</div></div>`;
                 html += owedBox('Gold', d.metals.Gold.owed.toFixed(3) + ' g', d.metals.Gold.owed > 0.001);
                 html += owedBox('Silver', d.metals.Silver.owed.toFixed(3) + ' g', d.metals.Silver.owed > 0.001);
-                html += owedBox('Amount credit', _pmRs(d.amt.owed), d.amt.owed > 0.001);
-                html += owedBox('Per-piece bills', _pmRs(Math.max(0, d.pc.due)), d.pc.due > 0.5);
+                html += owedBox('Amount owed (credit + per-piece)', _pmRs(amtAll), amtAll > 0.001).replace('<div style="background', '<div style="grid-column:1/-1; background');
                 html += '</div>';
                 // Breakdown
                 html += `<div style="${_hdCss}">Breakdown</div><div style="font-size:12.5px; line-height:1.7; margin-bottom:12px;">`;
