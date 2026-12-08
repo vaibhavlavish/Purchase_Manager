@@ -1099,6 +1099,10 @@
     // (weight x rate + extra cost), not grams — so it never touches the grams balance.
     function _pmFixed(p){ return p.status === 'credit' && p.creditType !== 'amount' && (p.rate || 0) > 0; }
     function _pmFixedOwed(p){ return (p.weight || 0) * (p.rate || 0) + (p.extra || 0); }
+    // Credit with NO rate (grams owed) can still carry an extra cost — that part is owed in rupees.
+    function _pmExtraOnly(p){ return p.status === 'credit' && p.creditType !== 'amount' && !((p.rate || 0) > 0) ? (p.extra || 0) : 0; }
+    function _pmRupeeCredit(p){ return p.status === 'credit' && (p.creditType === 'amount' || _pmFixed(p) || _pmExtraOnly(p) > 0); }
+    function _pmRupeeOwed(p){ return p.creditType === 'amount' ? (p.amount || 0) : _pmFixed(p) ? _pmFixedOwed(p) : _pmExtraOnly(p); }
     function getPartyCreditBalance(partyId, track, metal){
         const purchased = purchases
             .filter(p => p.partyId === partyId && p.track === track && p.metal === metal && p.status === 'credit' && !((p.rate || 0) > 0))
@@ -1113,8 +1117,8 @@
     // minus amount payments. Completely separate from the metal (grams) pool above.
     function getPartyAmountBalance(partyId, track){
         const owed = purchases
-            .filter(p => p.partyId === partyId && p.track === track && p.status === 'credit' && (p.creditType === 'amount' || _pmFixed(p)))
-            .reduce((s, p) => s + (p.creditType === 'amount' ? (p.amount || 0) : _pmFixedOwed(p)), 0);
+            .filter(p => p.partyId === partyId && p.track === track && _pmRupeeCredit(p))
+            .reduce((s, p) => s + _pmRupeeOwed(p), 0);
         const paid = payments
             .filter(pay => pay.partyId === partyId && pay.track === track && pay.payType === 'amount')
             .reduce((s, pay) => s + (pay.amount || 0), 0);
@@ -2069,14 +2073,14 @@ function computeCombinedAvgRate(metal){
         const fixed = isCredit && !isAmount && rateVal > 0;
         g('purchase-rate-field').style.display = isAmount ? 'none' : 'block';
         g('purchase-rate-label').textContent = isCredit ? 'RATE (₹/gram) — OPTIONAL' : 'RATE PAID (₹/gram) — OPTIONAL (blank = metal exchange)';
-        g('purchase-extra-field').style.display = (!isCredit || fixed) ? 'block' : 'none';
+        g('purchase-extra-field').style.display = isAmount ? 'none' : 'block';
         g('purchase-credit-note').style.display = isCredit ? 'block' : 'none';
         const owedNow = (parseFloat(g('purchase-weight').value) || 0) * rateVal + (parseFloat(g('purchase-extra').value) || 0);
         g('purchase-credit-note-text').textContent = isAmount
             ? 'This is a rupee amount you owe the supplier — no metal is counted. You will log a Payment (Amount) against this party as you settle it.'
             : fixed
                 ? `Rate locked. You owe ${_pmRs(owedNow)} (weight × rate + extra) — no grams are owed. Settle it later with a Payment (Amount).`
-                : "No rate entered: grams are owed and you'll log Payments each at its own rate. Enter a rate above to lock the price now and owe rupees instead.";
+                : "No rate entered: grams are owed and you'll log Payments each at its own rate. Enter a rate above to lock the price now and owe rupees instead. Any extra cost is owed separately in rupees.";
     }
 
     // Selecting "+ New Party…" prompts right away, instead of waiting
@@ -2278,6 +2282,7 @@ function computeCombinedAvgRate(metal){
             const updated = { ...existing, partyId, metal, weight, date: dateVal, createdAt, note: note || null };
             if (existing.status === 'credit' && existing.rate > 0 && !(rate > 0)) { showCustomAlert('Enter the fixed rate.'); return; }
             if (existing.status === 'paid' || existing.rate > 0) { updated.rate = rate; updated.extra = extra || null; }
+            else if (existing.status === 'credit' && existing.creditType !== 'amount') { updated.extra = extra || null; }
             if (existing.creditType === 'amount') { updated.amount = amount; updated.metal = ''; updated.weight = 0; }
             try {
                 await window.dbUpdate(window.dbRef(window.firebaseDB, 'purchases'), { [purchaseId]: updated });
@@ -2294,7 +2299,7 @@ function computeCombinedAvgRate(metal){
         const id = crypto.randomUUID();
         const entry = { id, partyId, planId, track, metal, weight, date: dateVal, createdAt, status, note: note || null };
         if (status === 'paid' || (!isAmount && rate > 0)) entry.rate = rate;
-        if (extra > 0 && !isAmount && (status === 'paid' || rate > 0)) entry.extra = extra;
+        if (extra > 0 && !isAmount) entry.extra = extra;
         if (isAmount) { entry.creditType = 'amount'; entry.amount = amount; entry.metal = ''; entry.weight = 0; }
         try {
             await window.dbUpdate(window.dbRef(window.firebaseDB, 'purchases'), { [id]: entry });
@@ -2322,7 +2327,7 @@ function computeCombinedAvgRate(metal){
         ['Gold', 'Silver'].forEach(m => {
             r[m] = sum(P.filter(p => p.metal === m && !((p.rate || 0) > 0)), p => p.weight || 0) - sum(Y.filter(x => x.metal === m), x => x.weight || 0);
         });
-        r.amt = sum(P.filter(p => p.creditType === 'amount' || _pmFixed(p)), p => p.creditType === 'amount' ? (p.amount || 0) : _pmFixedOwed(p))
+        r.amt = sum(P.filter(_pmRupeeCredit), _pmRupeeOwed)
               - sum(Y.filter(x => x.payType === 'amount'), x => x.amount || 0);
         return r;
     }
@@ -5580,7 +5585,7 @@ function computeCombinedAvgRate(metal){
             };
         });
         const amt = {
-            credit: pur.filter(p => p.status === 'credit' && (p.creditType === 'amount' || _pmFixed(p))).reduce((a, p) => a + (p.creditType === 'amount' ? (p.amount || 0) : _pmFixedOwed(p)), 0),
+            credit: pur.filter(_pmRupeeCredit).reduce((a, p) => a + _pmRupeeOwed(p), 0),
             paid: pay.filter(x => x.payType === 'amount').reduce((a, x) => a + (x.amount || 0), 0),
             owed: getPartyAmountBalance(pid, T)
         };
@@ -5600,7 +5605,7 @@ function computeCombinedAvgRate(metal){
             if (p.creditType === 'amount') txt = `Purchase · ${_pmRs(p.amount)} <span style="color:#FB8C00;">on credit</span>`;
             else if (_pmFixed(p)) txt = `Purchase · ${p.metal} ${(p.weight || 0).toFixed(3)}g @ ${_pmRs(p.rate)}/g <span style="color:#FB8C00;">on credit (owes ${_pmRs(_pmFixedOwed(p))}${p.extra ? ', incl. ' + _pmRs(p.extra) + ' extra' : ''})</span>`;
             else if (p.status === 'paid') txt = `Purchase · ${p.metal} ${(p.weight || 0).toFixed(3)}g @ ${_pmRs(p.rate)}/g${p.planId ? ' <span style="color:var(--text2);">(plan)</span>' : ''}`;
-            else txt = `Purchase · ${p.metal} ${(p.weight || 0).toFixed(3)}g <span style="color:#FB8C00;">on credit</span>`;
+            else txt = `Purchase · ${p.metal} ${(p.weight || 0).toFixed(3)}g <span style="color:#FB8C00;">on credit${p.extra ? ' + ' + _pmRs(p.extra) + ' extra owed' : ''}</span>`;
             if (p.source === 'adjust') txt = p.creditType === 'amount' ? `Balance adjustment · owes ${_pmRs(p.amount)} more` : `Balance adjustment · owes ${(p.weight || 0).toFixed(3)}g ${p.metal} more`;
             items.push({ t: p.createdAt, date: p.date, color: '#1C1C1E', txt, note: p.note, kind: 'pur', adj: p.source === 'adjust', id: p.id, pos: p.source === 'pos-oj' || p.source === 'pos' || p.source === 'pos-adhoc' });
         });
