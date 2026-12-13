@@ -2736,7 +2736,7 @@ function computeCombinedAvgRate(metal){
         if (k === 'all') {
             // earliest Track B cash-book entry or invoice, through today
             let min = _rpDate(now);
-            _pmCashSrc().forEach(e => { if (_rpTrackOk(e.track || 'A') && e.date && e.date < min) min = e.date; });
+            _pmCashSrc().forEach(e => { if (_rpTrackOk(e.track || 'A') && !_rpIsOpening(e) && e.date && e.date < min) min = e.date; });
             _pmSalesSrc().forEach(inv => { if (inv.draft || !_rpTrackOk(inv.track)) return; const d = new Date(inv.timestamp); if (!isNaN(d) && _rpDate(d) < min) min = _rpDate(d); });
             f = new Date(min + 'T12:00:00');
         }
@@ -2778,10 +2778,12 @@ function computeCombinedAvgRate(metal){
         return { dir: 'out', group: e.categoryName || (isSup ? 'Supplier' : 'Unassigned'), account: (isSup && e.supplier && e.supplier.partyName) ? e.supplier.partyName : (e.accountName || 'Unassigned') };
     }
     function _rpTrackOk(t){ return t === 'B'; }   // Report is Track B data only
+    // POS "Opening balance" entries set the starting cash only: they are never income, so the report ignores them on any date.
+    function _rpIsOpening(e){ return !!e && (e.categoryId === 'cat_opening' || e.accountId === 'acct_opening'); }
     // Report follows the CASH BOOK only (never invoices). Money handed back to a customer on a bill (type 'out')
     // is shown as a negative in Sales, so Sales = amount actually received minus amount paid back.
     function _rpEntries(from, to){
-        return _pmCashSrc().filter(e => _rpTrackOk(e.track || 'A') && e.date >= from && e.date <= to)
+        return _pmCashSrc().filter(e => _rpTrackOk(e.track || 'A') && !_rpIsOpening(e) && e.date >= from && e.date <= to)
             .map(e => e.type === 'out' ? { ...e, amount: -(e.amount || 0), _refund: true } : e);
     }
     function _rpTotals(entries){
